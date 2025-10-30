@@ -1,43 +1,74 @@
-Problem_str = sprintf('TPV3')
+Problem_str = sprintf('TPV7')
 nframes = 12
 
-# JPEG
-set terminal jpeg enhanced font "arial,10" fontscale 1.0 size 600, 400
+set terminal pdfcairo enhanced color font "Arial,12" size 5in,3in
 set hidden3d
 
-output_file = sprintf("%s_Contour_Plot.jpeg", Problem_str)
+output_file = sprintf("%s_Contour_Plot.pdf", Problem_str)
 set output output_file   # Correct: output set before plotting
 
 if (Problem_str eq 'TEST') {
    set xrange [-15:15]; 
-   set yrange [-7.5:7.5];   
-   set xlabel 'x_1 (km)'; 
-   set ylabel 'x_3 (km)';    
+   set yrange [-7.5:7.5];  
+   set xlabel font ",14"
+   set ylabel font ",14"   
+   set xtics font ",10"
+   set ytics font ",10"    
+   set xlabel 'Position x_1 (km)'; 
+   set ylabel 'Position x_3 (km)';    
+   set object 1 rect from -1.5,-1.5 to 1.5,1.5 front lw 1 dt '.' fillstyle empty
+   set label 1 "t=0 s" at 0,-1.1 center front font ",10"    
 }
 if (Problem_str eq 'TPV3') {
    set xrange [-15:15]
    set yrange [-7.5:7.5]
-   set xlabel 'x_1 (km)'; 
-   set ylabel 'x_3 (km)';
+   set xlabel font ",14"
+   set ylabel font ",14"   
+   set xtics font ",10"
+   set ytics font ",10"      
+   set xlabel 'Position x_1 (km)'; 
+   set ylabel 'Position x_3 (km)';    
+   set object 1 rect from -1.5,-1.5 to 1.5,1.5 front lw 1 dt '.' fillstyle empty
+   set label 1 "t=0 s" at 0,-1.1 center front font ",10"   
 }
 if (Problem_str eq 'TPV5') {
    set xrange [-15:15]
    set yrange [-15:0] 
-   set xlabel 'x_1 (km)'; 
-   set ylabel 'x_3 (km)';       
+   set xlabel font ",14"
+   set ylabel font ",14"   
+   set xtics font ",10"
+   set ytics font ",10"      
+   set xlabel 'Position x_1 (km)'; 
+   set ylabel 'Position x_3 (km)';          
+   set object 1 rect from -1.5,-9 to 1.5,-6 front lw 1 dt '.' fillstyle empty
+   set label 1 "t=0 s" at 0,-8.6 center front font ",10"   
 } 
 if (Problem_str eq 'TPV6') {
    set xrange [-15:15]
    set yrange [-15:0] 
-   set xlabel 'x_1 (km)'; 
-   set ylabel 'x_3 (km)';    
+   set xlabel font ",14"
+   set ylabel font ",14"   
+   set xtics font ",10"
+   set ytics font ",10"         
+   set xlabel 'Position x_1 (km)'; 
+   set ylabel 'Position x_3 (km)';        
+   set object 1 rect from -1.5,-9 to 1.5,-6 front lw 1 dt '.' fillstyle empty
+   set label 1 "t=0 s" at 0,-8.6 center front font ",10"   
 } 
 if (Problem_str eq 'TPV7') {
    set xrange [-15:15]
    set yrange [-15:0]
-   set xlabel 'x_1 (km)'; 
-   set ylabel 'x_3 (km)';    
+   set xlabel font ",14"
+   set ylabel font ",14"   
+   set xtics font ",10"
+   set ytics font ",10"      
+   set xlabel 'Position x_1 (km)'; 
+   set ylabel 'Position x_3 (km)';    
+   set object 1 rect from -1.5,-9 to 1.5,-6 front lw 1 dt '.' fillstyle empty
+   set label 1 "t=0 s" at 0,-8.6 center front font ",10"   
 }
+
+
 set contour base
 unset surface
 set view map
@@ -47,20 +78,7 @@ set zrange [-10:10]
 set cbrange [0.0:10] 
 
 # The FOR loop in this splot overlays the 3 data files correctly
-splot for [i=2:nframes:2] sprintf("../data/%s_Out%04d.dat", Problem_str, i) using 2:3:4 with lines title sprintf("%01d sec", i/2) lw 2
+set key outside top center horizontal font ",12"
+splot for [i=2:nframes:2] sprintf("../data/%s_Out%04d.dat", Problem_str, i) using 2:3:4 with lines title sprintf("t=%01d s", i/2) lw 2
 
 unset output  # Correctly close the output
-
-# EPS
-set terminal postscript eps color enhanced font "Times,12"
-output_file = sprintf("%s_Contour_Plot.eps", Problem_str)
-set output output_file   # Correct: output set before plotting
-replot
-unset output
-
-# PDF
-set terminal pdfcairo enhanced color font "Arial,12"
-output_file = sprintf("%s_Contour_Plot.pdf", Problem_str)
-set output output_file   # Correct: output set before plo
-replot
-unset output
