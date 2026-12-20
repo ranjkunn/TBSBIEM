@@ -35,6 +35,7 @@ The time convolution is evaluated on GPUs with OpenACC, and the Fourier modes ar
    ./Code_Usage
    ./Formulation
    ./examples
+   ./changelog
    ./publications
    ./citing
    ./authors
