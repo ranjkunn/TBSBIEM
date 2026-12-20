@@ -1,0 +1,17 @@
+TPV5_Station01 final_slip 3.384480e+00 peak_slip_rate 8.473570e+00 rupture_time 5.490000e+00
+TPV5_Station02 final_slip 3.082400e+00 peak_slip_rate 3.480473e+00 rupture_time 4.320000e+00
+TPV5_Station03 final_slip 4.703960e+00 peak_slip_rate 1.007440e+01 rupture_time 4.680000e+00
+TPV5_Station04 final_slip 4.799400e+00 peak_slip_rate 4.355290e+00 rupture_time 2.760000e+00
+TPV5_Station05 final_slip 5.178130e+00 peak_slip_rate 9.332240e+00 rupture_time 4.170000e+00
+TPV5_Station06 final_slip 4.789340e+00 peak_slip_rate 1.800100e+00 rupture_time 1.800000e+00
+TPV5_Station07 final_slip 5.364040e+00 peak_slip_rate 8.090740e+00 rupture_time 3.810000e+00
+TPV5_Station08 final_slip 5.665330e+00 peak_slip_rate 3.641040e+00 rupture_time 3.000000e-02
+TPV5_Station09 final_slip 5.282920e+00 peak_slip_rate 2.133927e+00 rupture_time 2.280000e+00
+TPV5_Station10 final_slip 3.473210e+00 peak_slip_rate 1.862330e+00 rupture_time 2.280000e+00
+TPV5_Station11 final_slip 5.139720e+00 peak_slip_rate 9.409180e+00 rupture_time 4.170000e+00
+TPV5_Station12 final_slip 4.428180e+00 peak_slip_rate 1.800100e+00 rupture_time 1.800000e+00
+TPV5_Station13 final_slip 4.749860e+00 peak_slip_rate 7.397190e+00 rupture_time 4.680000e+00
+TPV5_Station14 final_slip 3.457680e+00 peak_slip_rate 1.687431e+00 rupture_time 4.470000e+00
+TPV5_Station15 final_slip 3.303520e+00 peak_slip_rate 5.136150e+00 rupture_time 5.550000e+00
+TPV5_Station16 final_slip 2.904150e+00 peak_slip_rate 6.033322e+00 rupture_time 6.000000e+00
+fields ruptured_points 10201 mean_rupture_time 3.867212e+00 mean_slip 3.511972e+00 largest_peak_slip_rate 1.007437e+01

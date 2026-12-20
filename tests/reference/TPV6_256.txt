@@ -1,0 +1,6 @@
+TPV6_Station01 final_slip 5.537810e+00 peak_slip_rate 5.963196e+00 rupture_time 6.035290e+00
+TPV6_Station02 final_slip 6.096650e+00 peak_slip_rate 9.474500e+00 rupture_time 6.630700e+00
+TPV6_Station03 final_slip 1.063630e+01 peak_slip_rate 1.119080e+01 rupture_time 4.167870e+00
+TPV6_Station04 final_slip 6.991530e+00 peak_slip_rate 2.001250e+01 rupture_time 6.305930e+00
+TPV6_Station05 final_slip 6.255350e+00 peak_slip_rate 1.096330e+01 rupture_time 5.115110e+00
+fields ruptured_points 4225 mean_rupture_time 4.288213e+00 mean_slip 6.988103e+00 largest_peak_slip_rate 2.128365e+01
