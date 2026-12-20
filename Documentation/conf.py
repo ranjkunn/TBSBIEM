@@ -7,8 +7,8 @@
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
 project = 'TBSBIEM'
-copyright = '2025, Yenike Sharath Chandra Mouli and Ranjith Kunnath'
-author = 'Yenike Sharath Chandra Mouli and Ranjith Kunnath'
+copyright = '2025, Yenike Sharath Chandra Mouli, Avinash Gupta and Ranjith Kunnath'
+author = 'Yenike Sharath Chandra Mouli, Avinash Gupta and Ranjith Kunnath'
 release = '2.0.0'
 
 numfig = True
