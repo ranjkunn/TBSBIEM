@@ -9,7 +9,7 @@
 project = 'TBSBIEM'
 copyright = '2025, Yenike Sharath Chandra Mouli and Ranjith Kunnath'
 author = 'Yenike Sharath Chandra Mouli and Ranjith Kunnath'
-release = '2025.0.0.0'
+release = '2.0.0'
 
 numfig = True
 extensions = [
