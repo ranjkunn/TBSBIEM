@@ -40,7 +40,7 @@ gamma    : Non-dimensionalised time step (Refinement in Kernel interpolation.)
 **Kernel Info**
 input    : Give input as 0 if kernels to be calculated and stored in folder ./Kernels
 input    : Give input as 1 if kernels are calculated a priori and stored in folder ./Kernels
-1
+0
 **Background Frictional Properties**
 mus0     :  Static coefficient of friction
 0.677d0

@@ -1,0 +1,585 @@
+! ======================================================================
+!  mpi_conv.cuf  -  multi-GPU (MPI + OpenACC) time convolution for TBSBIEM
+!
+!  The time convolution is independent for every Fourier mode. The modes
+!  are divided among the MPI processes by columns (x3 wavenumber index j).
+!  Each process keeps the Fourier traction history for its own columns
+!  only and evaluates the convolution on its own GPU.
+!
+!  Process 0 runs the original program (input, FFTs, friction law,
+!  output). The other processes run worker_loop().
+!
+!  Half-spectrum storage: the tractions are real fields, so the Fourier
+!  amplitude at -k is the complex conjugate of that at k, and the same
+!  holds for the convolution. Only columns 1 .. nele3/2+1 are therefore
+!  stored and convolved; the remaining columns are filled by conjugation.
+!  This halves the history memory and the convolution time. Set the
+!  environment variable TBSBIEM_FULL_SPECTRUM=1 to switch it off.
+! ======================================================================
+MODULE mpiconv
+   USE mpi
+   USE, INTRINSIC :: iso_c_binding, ONLY: C_PTR, C_F_POINTER
+   IMPLICIT NONE
+   INTEGER, PARAMETER, PRIVATE :: DP = KIND(1.0D0)
+
+   INTEGER :: myrank = 0, nprocs = 1, ierr
+   INTEGER :: nele1_l, nele3_l, ntime_l, npts1_l, npts3_l
+   INTEGER :: j0, ncol                         ! first column and number of columns owned
+   INTEGER :: ncolt                            ! number of columns convolved in total (nele3, or nele3/2+1)
+   LOGICAL :: half_modes = .TRUE.              ! use the conjugate symmetry of the spectrum
+   INTEGER, ALLOCATABLE :: scount(:), sdispl(:)
+   REAL(DP) :: css_l, cssm_l, Mu_l, Mum_l, Cs_l, Csm_l, gamma_l, dt_l, factor1_l, factor2_l
+   REAL(DP), ALLOCATABLE :: wave1_l(:), wave3_l(:), q_l(:,:), qc_l(:,:)
+   REAL(DP), ALLOCATABLE :: m11u_l(:), m11d_l(:), m12u_l(:), m12d_l(:), m22u_l(:), m22d_l(:)
+   COMPLEX(DP), ALLOCATABLE :: h1(:,:,:), h2(:,:,:), h3(:,:,:)     ! history: (nele1, ncol, 0:ntime)
+#if defined(_CUDA) && defined(USE_PINNED)
+   ! (v10) page-locked host memory for the arrays that cross to the GPU every step
+   COMPLEX(DP), ALLOCATABLE, PINNED :: tf1(:,:), tf2(:,:), tf3(:,:)   ! current amplitudes, own columns
+   COMPLEX(DP), ALLOCATABLE, PINNED :: cv1(:,:), cv2(:,:), cv3(:,:)   ! convolution result, own columns
+#else
+   COMPLEX(DP), ALLOCATABLE :: tf1(:,:), tf2(:,:), tf3(:,:)        ! current amplitudes, own columns
+   COMPLEX(DP), ALLOCATABLE :: cv1(:,:), cv2(:,:), cv3(:,:)        ! convolution result, own columns
+#endif
+   ! Exchange buffers (18 December 2026). The program is compiled with -gpu=managed, so every
+   ! ALLOCATABLE array lives in CUDA managed memory. Such arrays are not handed to MPI any
+   ! more: MPI sends from and receives into xb and gb, which are obtained from MPI_Alloc_mem
+   ! (ordinary host memory), and the program copies between them and its own arrays.
+   ! Set the environment variable TBSBIEM_DIRECT_MPI=1 to hand the arrays to MPI directly,
+   ! as before.
+   COMPLEX(DP), POINTER :: xb(:,:) => NULL()                       ! own columns          (nele1, ncol)
+   COMPLEX(DP), POINTER :: gb(:,:) => NULL()                       ! all columns, process 0 only (nele1, ncolt)
+   LOGICAL :: nearest = .FALSE.                ! (v11) .TRUE.: nearest table entry, as before; default: linear interpolation
+   LOGICAL :: direct_mpi = .TRUE.              ! (v10) default: arrays go to MPI directly (they are ordinary host memory now)
+   REAL(DP) :: t_local = 0.0d0, t_xch = 0.0d0                      ! wall time on process 0: GPU loop, exchange
+   COMPLEX(DP), ALLOCATABLE :: bs(:,:,:)                           ! part of the convolution that does not change
+                                                                   ! during the normal-stress iteration (nele1, ncol, 9)
+
+CONTAINS
+
+   ! ------------------------------------------------------------------
+   ! Start MPI and bind this process to one GPU of its node.
+   ! ------------------------------------------------------------------
+   SUBROUTINE par_init()
+      USE openacc
+      INTEGER :: nodecomm, noderank, ngpu
+      CALL MPI_Init(ierr)
+      CALL MPI_Comm_rank(MPI_COMM_WORLD, myrank, ierr)
+      CALL MPI_Comm_size(MPI_COMM_WORLD, nprocs, ierr)
+      ! rank of this process among the processes on the same node
+      CALL MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, nodecomm, ierr)
+      CALL MPI_Comm_rank(nodecomm, noderank, ierr)
+      ngpu = acc_get_num_devices(acc_device_nvidia)
+      IF (ngpu > 0) CALL acc_set_device_num(MOD(noderank, ngpu), acc_device_nvidia)
+      WRITE(*,'(A,I0,A,I0,A,I0,A,I0,A)') ' process ', myrank, ' of ', nprocs, ': GPU ', MOD(noderank, MAX(ngpu,1)), &
+                                         ' of ', ngpu, ' visible on its node'
+   END SUBROUTINE par_init
+
+   SUBROUTINE par_finalize()
+      CALL MPI_Finalize(ierr)
+   END SUBROUTINE par_finalize
+
+   ! ------------------------------------------------------------------
+   ! Called by process 0 once, just before the time loop.
+   ! ------------------------------------------------------------------
+   SUBROUTINE conv_setup(nele1, nele3, ntime, n_pts1, n_pts3, css, cssm, Mu, Mum, Cs, Csm, &
+                         gamma, dt, factor1, factor2, wave1, wave3, q, qc,                  &
+                         m11u, m11d, m12u, m12d, m22u, m22d)
+      INTEGER,  INTENT(IN) :: nele1, nele3, ntime, n_pts1, n_pts3
+      REAL(DP), INTENT(IN) :: css, cssm, Mu, Mum, Cs, Csm, gamma, dt, factor1, factor2
+      REAL(DP), INTENT(IN) :: wave1(nele1), wave3(nele3), q(nele1,nele3), qc(nele1,nele3)
+      REAL(DP), INTENT(IN) :: m11u(0:n_pts1), m12u(0:n_pts1), m22u(0:n_pts1)
+      REAL(DP), INTENT(IN) :: m11d(0:n_pts3), m12d(0:n_pts3), m22d(0:n_pts3)
+      CHARACTER(LEN=8) :: envval
+      INTEGER :: envstat
+      nele1_l = nele1;  nele3_l = nele3;  ntime_l = ntime;  npts1_l = n_pts1;  npts3_l = n_pts3
+      css_l = css;  cssm_l = cssm;  Mu_l = Mu;  Mum_l = Mum;  Cs_l = Cs;  Csm_l = Csm
+      gamma_l = gamma;  dt_l = dt;  factor1_l = factor1;  factor2_l = factor2
+      ALLOCATE(wave1_l(nele1), wave3_l(nele3), q_l(nele1,nele3), qc_l(nele1,nele3))
+      ALLOCATE(m11u_l(0:n_pts1), m12u_l(0:n_pts1), m22u_l(0:n_pts1))
+      ALLOCATE(m11d_l(0:n_pts3), m12d_l(0:n_pts3), m22d_l(0:n_pts3))
+      wave1_l = wave1;  wave3_l = wave3;  q_l = q;  qc_l = qc
+      m11u_l = m11u;  m12u_l = m12u;  m22u_l = m22u
+      m11d_l = m11d;  m12d_l = m12d;  m22d_l = m22d
+      CALL GET_ENVIRONMENT_VARIABLE('TBSBIEM_FULL_SPECTRUM', envval, STATUS=envstat)
+      IF (envstat == 0 .AND. envval(1:1) == '1') half_modes = .FALSE.
+      CALL GET_ENVIRONMENT_VARIABLE('TBSBIEM_DIRECT_MPI', envval, STATUS=envstat)
+      IF (envstat == 0 .AND. envval(1:1) == '0') direct_mpi = .FALSE.   ! TBSBIEM_DIRECT_MPI=0: go through separate buffers
+      CALL GET_ENVIRONMENT_VARIABLE('TBSBIEM_NEAREST', envval, STATUS=envstat)
+      IF (envstat == 0 .AND. envval(1:1) == '1') nearest = .TRUE.
+      CALL conv_share()
+   END SUBROUTINE conv_setup
+
+   ! ------------------------------------------------------------------
+   ! Called by every process: share the set-up data, divide the columns,
+   ! allocate the local history.
+   ! ------------------------------------------------------------------
+   SUBROUTINE conv_share()
+      INTEGER  :: ibuf(8), r, base, rem, jc
+      INTEGER  :: nbad
+      REAL(DP) :: lsum(20), rsum(20)
+      TYPE(C_PTR) :: cp
+      INTEGER(KIND=MPI_ADDRESS_KIND) :: nbytes
+      REAL(DP) :: rbuf(10)
+      ibuf = (/ nele1_l, nele3_l, ntime_l, npts1_l, npts3_l, MERGE(1, 0, half_modes), MERGE(1, 0, direct_mpi), MERGE(1, 0, nearest) /)
+      rbuf = (/ css_l, cssm_l, Mu_l, Mum_l, Cs_l, Csm_l, gamma_l, dt_l, factor1_l, factor2_l /)
+      CALL MPI_Bcast(ibuf, 8,  MPI_INTEGER,          0, MPI_COMM_WORLD, ierr)
+      CALL MPI_Bcast(rbuf, 10, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+      IF (myrank /= 0) THEN
+         nele1_l = ibuf(1);  nele3_l = ibuf(2);  ntime_l = ibuf(3);  npts1_l = ibuf(4);  npts3_l = ibuf(5)
+         half_modes = (ibuf(6) == 1)
+         direct_mpi = (ibuf(7) == 1)
+         nearest = (ibuf(8) == 1)
+         css_l = rbuf(1);  cssm_l = rbuf(2);  Mu_l = rbuf(3);  Mum_l = rbuf(4);  Cs_l = rbuf(5)
+         Csm_l = rbuf(6);  gamma_l = rbuf(7);  dt_l = rbuf(8);  factor1_l = rbuf(9);  factor2_l = rbuf(10)
+         ALLOCATE(wave1_l(nele1_l), wave3_l(nele3_l), q_l(nele1_l,nele3_l), qc_l(nele1_l,nele3_l))
+         ALLOCATE(m11u_l(0:npts1_l), m12u_l(0:npts1_l), m22u_l(0:npts1_l))
+         ALLOCATE(m11d_l(0:npts3_l), m12d_l(0:npts3_l), m22d_l(0:npts3_l))
+      END IF
+      CALL bcast_dp(wave1_l, nele1_l)
+      CALL bcast_dp(wave3_l, nele3_l)
+      CALL bcast_dp(q_l,     nele1_l*nele3_l)
+      CALL bcast_dp(qc_l,    nele1_l*nele3_l)
+      CALL bcast_dp(m11u_l,  npts1_l+1)
+      CALL bcast_dp(m12u_l,  npts1_l+1)
+      CALL bcast_dp(m22u_l,  npts1_l+1)
+      CALL bcast_dp(m11d_l,  npts3_l+1)
+      CALL bcast_dp(m12d_l,  npts3_l+1)
+      CALL bcast_dp(m22d_l,  npts3_l+1)
+
+      ! check that every process holds the same set-up data as process 0
+      lsum = (/ SUM(wave1_l), SUM(wave3_l), SUM(q_l), SUM(qc_l), SUM(m11u_l), SUM(m12u_l), SUM(m22u_l), &
+                SUM(m11d_l), SUM(m12d_l), SUM(m22d_l), css_l, cssm_l, Mu_l, Mum_l, Cs_l, Csm_l, gamma_l, dt_l, &
+                factor1_l, factor2_l /)
+      IF (myrank /= 0) THEN
+         CALL MPI_Send(lsum, 20, MPI_DOUBLE_PRECISION, 0, 77, MPI_COMM_WORLD, ierr)
+      ELSE
+         WRITE(*,'(A)') ' mpi_conv: version 12, 19 December 2026 (iteration for the current traction corrected)'
+         nbad = 0
+         DO r = 1, nprocs-1
+            CALL MPI_Recv(rsum, 20, MPI_DOUBLE_PRECISION, r, 77, MPI_COMM_WORLD, MPI_STATUS_IGNORE, ierr)
+            DO jc = 1, 20
+               IF (rsum(jc) /= lsum(jc)) THEN
+                  nbad = nbad + 1
+                  WRITE(*,'(A,I0,A,I0,A,2ES24.16)') ' SET-UP DATA DIFFER: process ', r, ', item ', jc, ': ', rsum(jc), lsum(jc)
+               END IF
+            END DO
+         END DO
+         IF (nprocs > 1 .AND. nbad == 0) WRITE(*,'(A)') ' Set-up data check: identical on all processes'
+      END IF
+
+      ! columns to be convolved: all of them, or the first half of the spectrum
+      ncolt = nele3_l
+      IF (half_modes) ncolt = nele3_l/2 + 1
+      IF (myrank == 0) WRITE(*,'(A,I0,A,I0,A)') ' Convolution on ', ncolt, ' of ', nele3_l, ' columns of Fourier modes'
+
+      ! divide these columns as evenly as possible among the processes
+      IF (nprocs > ncolt) THEN
+         IF (myrank == 0) WRITE(*,*) 'ERROR: more MPI processes than columns of Fourier modes.'
+         CALL MPI_Abort(MPI_COMM_WORLD, 1, ierr)
+      END IF
+      ALLOCATE(scount(0:nprocs-1), sdispl(0:nprocs-1))
+      base = ncolt / nprocs
+      rem  = MOD(ncolt, nprocs)
+      jc = 0
+      DO r = 0, nprocs-1
+         scount(r) = base
+         IF (r < rem) scount(r) = base + 1
+         sdispl(r) = jc * nele1_l
+         IF (r == myrank) THEN
+            j0   = jc + 1
+            ncol = scount(r)
+         END IF
+         jc = jc + scount(r)
+         scount(r) = scount(r) * nele1_l          ! counts in array elements
+      END DO
+
+      ALLOCATE(h1(nele1_l,ncol,0:ntime_l), h2(nele1_l,ncol,0:ntime_l), h3(nele1_l,ncol,0:ntime_l))
+      ALLOCATE(tf1(nele1_l,ncol), tf2(nele1_l,ncol), tf3(nele1_l,ncol))
+      ALLOCATE(cv1(nele1_l,ncol), cv2(nele1_l,ncol), cv3(nele1_l,ncol))
+      ALLOCATE(bs(nele1_l,ncol,9))
+      ! (v9) Explicit device data; the program is no longer compiled with managed memory.
+      ! The history exists on the GPU only: the host copies of h1, h2, h3 are allocated but never
+      ! touched, so they take no host memory. tf and cv are moved with update directives.
+!$acc enter data create(h1, h2, h3, tf1, tf2, tf3, cv1, cv2, cv3, bs) &
+!$acc&           copyin(wave1_l, wave3_l, q_l, qc_l, m11u_l, m12u_l, m22u_l, m11d_l, m12d_l, m22d_l)
+      CALL zero_history()
+
+      ! exchange buffers in ordinary host memory (16 bytes per element)
+      nbytes = 16_MPI_ADDRESS_KIND * INT(nele1_l, MPI_ADDRESS_KIND) * INT(ncol, MPI_ADDRESS_KIND)
+      CALL MPI_Alloc_mem(nbytes, MPI_INFO_NULL, cp, ierr)
+      CALL C_F_POINTER(cp, xb, (/ nele1_l, ncol /))
+      IF (myrank == 0) THEN
+         nbytes = 16_MPI_ADDRESS_KIND * INT(nele1_l, MPI_ADDRESS_KIND) * INT(ncolt, MPI_ADDRESS_KIND)
+         CALL MPI_Alloc_mem(nbytes, MPI_INFO_NULL, cp, ierr)
+         CALL C_F_POINTER(cp, gb, (/ nele1_l, ncolt /))
+         IF (.NOT. direct_mpi) WRITE(*,'(A)') ' TBSBIEM_DIRECT_MPI=0: exchange through separate host buffers'
+         IF (nearest) THEN
+            WRITE(*,'(A)') ' Kernel tables: nearest entry (TBSBIEM_NEAREST=1)'
+         ELSE
+            WRITE(*,'(A)') ' Kernel tables: linear interpolation'
+         END IF
+      END IF
+   END SUBROUTINE conv_share
+
+   ! Set the history to zero, on the device.
+   SUBROUTINE zero_history()
+      INTEGER :: i, j, k, n1, nc, nt
+      n1 = nele1_l;  nc = ncol;  nt = ntime_l
+!$acc parallel loop collapse(3) present(h1, h2, h3)
+      DO k = 0, nt
+         DO j = 1, nc
+            DO i = 1, n1
+               h1(i,j,k) = (0.0d0,0.0d0);  h2(i,j,k) = (0.0d0,0.0d0);  h3(i,j,k) = (0.0d0,0.0d0)
+            END DO
+         END DO
+      END DO
+   END SUBROUTINE zero_history
+
+   ! ------------------------------------------------------------------
+   ! Broadcast a real array from process 0 through a buffer in ordinary
+   ! host memory (the array itself is in CUDA managed memory).
+   ! ------------------------------------------------------------------
+   SUBROUTINE bcast_dp(a, n)
+      INTEGER,  INTENT(IN)    :: n
+      REAL(DP), INTENT(INOUT) :: a(n)
+      REAL(DP), POINTER :: t(:)
+      TYPE(C_PTR) :: cp
+      INTEGER(KIND=MPI_ADDRESS_KIND) :: nbytes
+      IF (direct_mpi) THEN
+         CALL MPI_Bcast(a, n, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+         RETURN
+      END IF
+      nbytes = 8_MPI_ADDRESS_KIND * INT(n, MPI_ADDRESS_KIND)
+      CALL MPI_Alloc_mem(nbytes, MPI_INFO_NULL, cp, ierr)
+      CALL C_F_POINTER(cp, t, (/ n /))
+      IF (myrank == 0) t(1:n) = a(1:n)
+      CALL MPI_Bcast(t, n, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+      IF (myrank /= 0) a(1:n) = t(1:n)
+      CALL MPI_Free_mem(t, ierr)
+   END SUBROUTINE bcast_dp
+
+   ! ------------------------------------------------------------------
+   ! Called by process 0 in place of the original convolution loop.
+   ! In : tauf1..3  Fourier amplitudes of the tractions (nele1, nele3)
+   ! Out: conv1..3  convolution terms in Fourier space  (nele1, nele3)
+   ! ------------------------------------------------------------------
+   SUBROUTINE conv_exchange(itime, itter, tauf1, tauf2, tauf3, conv1, conv2, conv3)
+      INTEGER, INTENT(IN) :: itime, itter
+      COMPLEX(DP), INTENT(IN)  :: tauf1(nele1_l,nele3_l), tauf2(nele1_l,nele3_l), tauf3(nele1_l,nele3_l)
+      COMPLEX(DP), INTENT(OUT) :: conv1(nele1_l,nele3_l), conv2(nele1_l,nele3_l), conv3(nele1_l,nele3_l)
+      INTEGER :: ctrl(2), i, j, ip, jp
+      REAL(DP) :: ta, tb, tc
+      ta = MPI_Wtime()
+      ctrl(1) = itime;  ctrl(2) = itter
+      CALL MPI_Bcast(ctrl, 2, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+      IF (direct_mpi) THEN
+         CALL MPI_Scatterv(tauf1, scount, sdispl, MPI_DOUBLE_COMPLEX, tf1, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         CALL MPI_Scatterv(tauf2, scount, sdispl, MPI_DOUBLE_COMPLEX, tf2, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         CALL MPI_Scatterv(tauf3, scount, sdispl, MPI_DOUBLE_COMPLEX, tf3, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+      ELSE
+         gb(:,:) = tauf1(:,1:ncolt)
+         CALL MPI_Scatterv(gb, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         tf1(:,:) = xb(:,:)
+         gb(:,:) = tauf2(:,1:ncolt)
+         CALL MPI_Scatterv(gb, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         tf2(:,:) = xb(:,:)
+         gb(:,:) = tauf3(:,1:ncolt)
+         CALL MPI_Scatterv(gb, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         tf3(:,:) = xb(:,:)
+      END IF
+      tb = MPI_Wtime()
+      CALL conv_local(itime, itter)
+      tc = MPI_Wtime()
+      t_local = t_local + tc - tb
+      IF (direct_mpi) THEN
+         CALL MPI_Gatherv(cv1, nele1_l*ncol, MPI_DOUBLE_COMPLEX, conv1, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         CALL MPI_Gatherv(cv2, nele1_l*ncol, MPI_DOUBLE_COMPLEX, conv2, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         CALL MPI_Gatherv(cv3, nele1_l*ncol, MPI_DOUBLE_COMPLEX, conv3, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+      ELSE
+         xb(:,:) = cv1(:,:)
+         CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, gb, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         conv1(:,1:ncolt) = gb(:,:)
+         xb(:,:) = cv2(:,:)
+         CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, gb, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         conv2(:,1:ncolt) = gb(:,:)
+         xb(:,:) = cv3(:,:)
+         CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, gb, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         conv3(:,1:ncolt) = gb(:,:)
+      END IF
+      ! fill the other half of the spectrum: mode (i,j) is the conjugate of mode (ip,jp) = -(i,j)
+      IF (half_modes) THEN
+!$omp parallel do private(i, ip, jp)
+         DO j = ncolt+1, nele3_l
+            jp = nele3_l + 2 - j
+            DO i = 1, nele1_l
+               ip = 1
+               IF (i > 1) ip = nele1_l + 2 - i
+               conv1(i,j) = CONJG(conv1(ip,jp))
+               conv2(i,j) = CONJG(conv2(ip,jp))
+               conv3(i,j) = CONJG(conv3(ip,jp))
+            END DO
+         END DO
+      END IF
+      t_xch = t_xch + (tb - ta) + (MPI_Wtime() - tc)
+   END SUBROUTINE conv_exchange
+
+   ! Called by process 0 after the time loop: tells the workers to finish.
+   SUBROUTINE conv_stop()
+      INTEGER :: ctrl(2)
+      ctrl = -1
+      CALL MPI_Bcast(ctrl, 2, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+   END SUBROUTINE conv_stop
+
+   ! ------------------------------------------------------------------
+   ! Main routine of every process other than 0.
+   ! ------------------------------------------------------------------
+   SUBROUTINE worker_loop()
+      INTEGER :: ctrl(2)
+      COMPLEX(DP) :: dummy(1)
+      CALL conv_share()
+      DO
+         CALL MPI_Bcast(ctrl, 2, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+         IF (ctrl(1) < 0) EXIT
+         IF (direct_mpi) THEN
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, tf1, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, tf2, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, tf3, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         ELSE
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            tf1(:,:) = xb(:,:)
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            tf2(:,:) = xb(:,:)
+            CALL MPI_Scatterv(dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            tf3(:,:) = xb(:,:)
+         END IF
+         CALL conv_local(ctrl(1), ctrl(2))
+         IF (direct_mpi) THEN
+            CALL MPI_Gatherv(cv1, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            CALL MPI_Gatherv(cv2, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            CALL MPI_Gatherv(cv3, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         ELSE
+            xb(:,:) = cv1(:,:)
+            CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            xb(:,:) = cv2(:,:)
+            CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+            xb(:,:) = cv3(:,:)
+            CALL MPI_Gatherv(xb, nele1_l*ncol, MPI_DOUBLE_COMPLEX, dummy, scount, sdispl, MPI_DOUBLE_COMPLEX, 0, MPI_COMM_WORLD, ierr)
+         END IF
+      END DO
+   END SUBROUTINE worker_loop
+
+   ! ------------------------------------------------------------------
+   ! The convolution for the columns owned by this process. The formulas
+   ! are those of the original main.cuf (Step 4.3); only the column index
+   ! is local (j) for the history and global (jg) for the wavenumbers.
+   !
+   ! Iteration for the traction at the current time (v12). The trapezoidal
+   ! rule needs the traction at the current time in the zero-lag term,
+   ! which is the M12 coupling only, because M11(0) = M22(0) = J1(0) = 0.
+   ! On the first pass (itter = 1) tf is the traction of the previous time
+   ! step: it is stored in history slot itime-1 and also used as the first
+   ! estimate in the zero-lag term. On the later passes tf is the new
+   ! estimate of the current traction: it is used in the zero-lag term
+   ! only and the history is left alone. The sum over slots 0 .. itime-2
+   ! is computed on the first pass, kept in bs, and reused.
+   ! (Up to version 11 every pass overwrote slot itime-1, which was wrong.)
+   ! ------------------------------------------------------------------
+   SUBROUTINE conv_local(itime, itter)
+      INTEGER, INTENT(IN) :: itime, itter
+      INTEGER  :: i, j, jg, ktime, n1, nc, jfirst
+      LOGICAL  :: fresh, store
+      REAL(DP) :: css, cssm, Mu, Mum, Cs, Csm, gamma, dt, factor1, factor2, time
+      REAL(DP) :: aq, qq, w1, w3, w1o, w3o, w13
+      REAL(DP) :: xu, xd, wu, wd            ! (v11) position in the kernel tables and interpolation weights
+      INTEGER  :: iu, id, ju, jd, np1, np3
+      LOGICAL  :: near
+      LOGICAL  :: nyq1, nyq3
+      INTEGER  :: n3
+      LOGICAL  :: half
+      REAL(DP) :: c11u, c11d, c121u, c122u, c121d, c122d, c22u, c22d, c33u, c33d
+      REAL(DP) :: c111u, c111d, c1121u, c1121d, c222u, c222d, c333u, c333d
+      COMPLEX(DP) :: s11, s12, s13, s21, s22, s23, s31, s32, s33
+      COMPLEX(DP), PARAMETER :: ci = (0.0d0, 1.0d0)
+
+      ! local copies of the module scalars for the accelerator region
+      css = css_l;  cssm = cssm_l;  Mu = Mu_l;  Mum = Mum_l;  Cs = Cs_l;  Csm = Csm_l
+      gamma = gamma_l;  dt = dt_l;  factor1 = factor1_l;  factor2 = factor2_l
+      n1 = nele1_l;  nc = ncol;  jfirst = j0;  n3 = nele3_l;  half = half_modes
+      np1 = npts1_l;  np3 = npts3_l;  near = nearest
+      time  = itime * dt
+      fresh = (itter == 1) .OR. (itime == 1)      ! recompute the part kept in bs?
+      ! (v12) History slot itime-1 holds the traction at the previous time step. It is written on
+      ! the first pass only, when tf is that traction. On the later passes tf is the estimate of
+      ! the traction at the current time; it enters the zero-lag term only and is not stored.
+      store = (itter == 1)
+
+!$acc update device(tf1, tf2, tf3)
+!$acc parallel loop collapse(2) &
+!$acc& present(h1, h2, h3, tf1, tf2, tf3, cv1, cv2, cv3, bs) &
+!$acc& present(wave1_l, wave3_l, q_l, qc_l, m11u_l, m12u_l, m22u_l, m11d_l, m12d_l, m22d_l) &
+!$acc& private(jg, aq, qq, w1, w3, w1o, w3o, w13, nyq1, nyq3, ktime) &
+!$acc& private(xu, xd, wu, wd, iu, id, ju, jd) &
+!$acc& private(c11u, c11d, c121u, c122u, c121d, c122d, c22u, c22d, c33u, c33d) &
+!$acc& private(c111u, c111d, c1121u, c1121d, c222u, c222d, c333u, c333d) &
+!$acc& private(s11, s12, s13, s21, s22, s23, s31, s32, s33)
+      DO j = 1, nc
+         DO i = 1, n1
+            jg = jfirst + j - 1
+            aq = DABS(qc_l(i,jg))
+            qq = DABS(q_l(i,jg))
+            w1 = wave1_l(i)
+            w3 = wave3_l(jg)
+            ! w1o and w3o multiply the terms that are odd in one wavenumber, and w13 those
+            ! proportional to w1*w3. On the Nyquist row or column +k and -k are the same mode,
+            ! so these terms have no definite sign there. The full-spectrum code removes them
+            ! when it takes the real part of the inverse transform; with half-spectrum storage
+            ! they are set to zero explicitly, which gives the same result. (At the point where
+            ! both wavenumbers are Nyquist the product w1*w3 is kept, as in the original.)
+            w1o = w1
+            w3o = w3
+            w13 = w1*w3
+            IF (half) THEN
+               nyq1 = (2*(i-1)  == n1)
+               nyq3 = (2*(jg-1) == n3)
+               IF (nyq1) w1o = 0.0d0
+               IF (nyq3) w3o = 0.0d0
+               IF (nyq1 .NEQV. nyq3) w13 = 0.0d0
+            END IF
+
+            ! store the amplitudes of the previous time step in the history (slot itime-1)
+            IF (store) THEN
+               h1(i,j,itime-1) = tf1(i,j)
+               h2(i,j,itime-1) = tf2(i,j)
+               h3(i,j,itime-1) = tf3(i,j)
+            END IF
+
+            IF (fresh) THEN
+               ! ---- terms from slot 0 and slots 1 .. itime-2 ----
+               ! (v11) table position; entries iu, ju bracket it (ju = iu when nearest or at the end of the table)
+               xu = aq*time*Cs /gamma
+               xd = aq*time*Csm/gamma
+               IF (near) THEN
+                  iu = MIN(NINT(xu), np1);  wu = 0.0d0
+                  id = MIN(NINT(xd), np3);  wd = 0.0d0
+               ELSE
+                  iu = MIN(INT(xu), np1);  wu = xu - iu
+                  id = MIN(INT(xd), np3);  wd = xd - id
+               END IF
+               ju = MIN(iu+1, np1);  jd = MIN(id+1, np3)
+               c11u   = (css/Mu)  *(m11u_l(iu) + wu*(m11u_l(ju) - m11u_l(iu)))
+               c11d   = (cssm/Mum)*(m11d_l(id) + wd*(m11d_l(jd) - m11d_l(id)))
+               c121u  = (css/Mu)  *(m12u_l(iu) + wu*(m12u_l(ju) - m12u_l(iu)))
+               c121d  = (cssm/Mum)*(m12d_l(id) + wd*(m12d_l(jd) - m12d_l(id)))
+               c22u   = (css/Mu)  *(m22u_l(iu) + wu*(m22u_l(ju) - m22u_l(iu)))
+               c22d   = (cssm/Mum)*(m22d_l(id) + wd*(m22d_l(jd) - m22d_l(id)))
+               c33u  = (css/Mu)  *BESSEL_J1(aq*time*Cs)
+               c33d  = (cssm/Mum)*BESSEL_J1(aq*time*Csm)
+
+               s11 = 0.5d0*(w1**2*(c11u+c11d)+w3**2*(c33u+c33d))*h1(i,j,0)*dt/qq
+               s12 = 0.5d0*(c121u-c121d)*h2(i,j,0)*w1o*ci*dt
+               s13 = 0.5d0*((c11u+c11d)-(c33u+c33d))*w13*h3(i,j,0)*dt/qq
+
+               s21 = 0.5d0*(c121u-c121d)*h1(i,j,0)*w1o*(-ci)*dt
+               s22 = 0.5d0*(c22u+c22d)*h2(i,j,0)*aq*dt
+               s23 = 0.5d0*(c121u-c121d)*h3(i,j,0)*w3o*(-ci)*dt
+
+               s31 = 0.5d0*((c11u+c11d)-(c33u+c33d))*w13*h1(i,j,0)*dt/qq
+               s32 = 0.5d0*(c121u-c121d)*h2(i,j,0)*w3o*ci*dt
+               s33 = 0.5d0*(w3**2*(c11u+c11d)+w1**2*(c33u+c33d))*h3(i,j,0)*dt/qq
+
+!$acc loop seq
+               DO ktime = 1, itime-2
+                  ! (v11) table position; entries iu, ju bracket it (ju = iu when nearest or at the end of the table)
+                  xu = aq*(itime-ktime)*dt*Cs /gamma
+                  xd = aq*(itime-ktime)*dt*Csm/gamma
+                  IF (near) THEN
+                     iu = MIN(NINT(xu), np1);  wu = 0.0d0
+                     id = MIN(NINT(xd), np3);  wd = 0.0d0
+                  ELSE
+                     iu = MIN(INT(xu), np1);  wu = xu - iu
+                     id = MIN(INT(xd), np3);  wd = xd - id
+                  END IF
+                  ju = MIN(iu+1, np1);  jd = MIN(id+1, np3)
+                  c111u  = (css/Mu)  *(m11u_l(iu) + wu*(m11u_l(ju) - m11u_l(iu)))
+                  c111d  = (cssm/Mum)*(m11d_l(id) + wd*(m11d_l(jd) - m11d_l(id)))
+                  c1121u = (css/Mu)  *(m12u_l(iu) + wu*(m12u_l(ju) - m12u_l(iu)))
+                  c1121d = (cssm/Mum)*(m12d_l(id) + wd*(m12d_l(jd) - m12d_l(id)))
+                  c222u  = (css/Mu)  *(m22u_l(iu) + wu*(m22u_l(ju) - m22u_l(iu)))
+                  c222d  = (cssm/Mum)*(m22d_l(id) + wd*(m22d_l(jd) - m22d_l(id)))
+                  c333u  = (css/Mu)  *BESSEL_J1(aq*(itime-ktime)*dt*Cs)
+                  c333d  = (cssm/Mum)*BESSEL_J1(aq*(itime-ktime)*dt*Csm)
+
+                  s11 = s11 + (w1**2*(c111u+c111d)+w3**2*(c333u+c333d))*h1(i,j,ktime)*dt/qq
+                  s12 = s12 + (c1121u-c1121d)*h2(i,j,ktime)*w1o*ci*dt
+                  s13 = s13 + ((c111u+c111d)-(c333u+c333d))*w13*h3(i,j,ktime)*dt/qq
+
+                  s21 = s21 + (c1121u-c1121d)*h1(i,j,ktime)*w1o*(-ci)*dt
+                  s22 = s22 + (c222u+c222d)*h2(i,j,ktime)*aq*dt
+                  s23 = s23 + (c1121u-c1121d)*h3(i,j,ktime)*w3o*(-ci)*dt
+
+                  s31 = s31 + ((c111u+c111d)-(c333u+c333d))*w13*h1(i,j,ktime)*dt/qq
+                  s32 = s32 + (c1121u-c1121d)*h2(i,j,ktime)*w3o*ci*dt
+                  s33 = s33 + (w3**2*(c111u+c111d)+w1**2*(c333u+c333d))*h3(i,j,ktime)*dt/qq
+               END DO
+
+               bs(i,j,1) = s11;  bs(i,j,2) = s12;  bs(i,j,3) = s13
+               bs(i,j,4) = s21;  bs(i,j,5) = s22;  bs(i,j,6) = s23
+               bs(i,j,7) = s31;  bs(i,j,8) = s32;  bs(i,j,9) = s33
+            ELSE
+               s11 = bs(i,j,1);  s12 = bs(i,j,2);  s13 = bs(i,j,3)
+               s21 = bs(i,j,4);  s22 = bs(i,j,5);  s23 = bs(i,j,6)
+               s31 = bs(i,j,7);  s32 = bs(i,j,8);  s33 = bs(i,j,9)
+            END IF
+
+            ! ---- zero-lag terms: the estimate of the traction at the current time (v12: tf, not the history) ----
+            c122u = (css/Mu)  *m12u_l(0)
+            c122d = (cssm/Mum)*m12d_l(0)
+            s12 = s12 + 0.5d0*(c122u-c122d)*tf2(i,j)*w1o*ci*dt
+            s21 = s21 + 0.5d0*(c122u-c122d)*tf1(i,j)*w1o*(-ci)*dt
+            s23 = s23 + 0.5d0*(c122u-c122d)*tf3(i,j)*w3o*(-ci)*dt
+            s32 = s32 + 0.5d0*(c122u-c122d)*tf2(i,j)*w3o*ci*dt
+
+            IF (itime >= 2) THEN            ! the term at lag dt: history slot itime-1 (traction at the previous step)
+               ! (v11) table position; entries iu, ju bracket it (ju = iu when nearest or at the end of the table)
+               xu = aq*dt*Cs /gamma
+               xd = aq*dt*Csm/gamma
+               IF (near) THEN
+                  iu = MIN(NINT(xu), np1);  wu = 0.0d0
+                  id = MIN(NINT(xd), np3);  wd = 0.0d0
+               ELSE
+                  iu = MIN(INT(xu), np1);  wu = xu - iu
+                  id = MIN(INT(xd), np3);  wd = xd - id
+               END IF
+               ju = MIN(iu+1, np1);  jd = MIN(id+1, np3)
+               c111u  = (css/Mu)  *(m11u_l(iu) + wu*(m11u_l(ju) - m11u_l(iu)))
+               c111d  = (cssm/Mum)*(m11d_l(id) + wd*(m11d_l(jd) - m11d_l(id)))
+               c1121u = (css/Mu)  *(m12u_l(iu) + wu*(m12u_l(ju) - m12u_l(iu)))
+               c1121d = (cssm/Mum)*(m12d_l(id) + wd*(m12d_l(jd) - m12d_l(id)))
+               c222u  = (css/Mu)  *(m22u_l(iu) + wu*(m22u_l(ju) - m22u_l(iu)))
+               c222d  = (cssm/Mum)*(m22d_l(id) + wd*(m22d_l(jd) - m22d_l(id)))
+               c333u  = (css/Mu)  *BESSEL_J1(aq*dt*Cs)
+               c333d  = (cssm/Mum)*BESSEL_J1(aq*dt*Csm)
+
+               s11 = s11 + (w1**2*(c111u+c111d)+w3**2*(c333u+c333d))*h1(i,j,itime-1)*dt/qq
+               s12 = s12 + (c1121u-c1121d)*h2(i,j,itime-1)*w1o*ci*dt
+               s13 = s13 + ((c111u+c111d)-(c333u+c333d))*w13*h3(i,j,itime-1)*dt/qq
+
+               s21 = s21 + (c1121u-c1121d)*h1(i,j,itime-1)*w1o*(-ci)*dt
+               s22 = s22 + (c222u+c222d)*h2(i,j,itime-1)*aq*dt
+               s23 = s23 + (c1121u-c1121d)*h3(i,j,itime-1)*w3o*(-ci)*dt
+
+               s31 = s31 + ((c111u+c111d)-(c333u+c333d))*w13*h1(i,j,itime-1)*dt/qq
+               s32 = s32 + (c1121u-c1121d)*h2(i,j,itime-1)*w3o*ci*dt
+               s33 = s33 + (w3**2*(c111u+c111d)+w1**2*(c333u+c333d))*h3(i,j,itime-1)*dt/qq
+            END IF
+
+            cv1(i,j) = (s11+s12+s13)/factor1
+            cv2(i,j) = (s21+s22+s23)/factor2
+            cv3(i,j) = (s31+s32+s33)/factor1
+         END DO
+      END DO
+!$acc end parallel loop
+!$acc update host(cv1, cv2, cv3)
+   END SUBROUTINE conv_local
+
+END MODULE mpiconv

@@ -1,0 +1,188 @@
+!======================================================================
+! kernel_new.f90 (module) + kernel_table.f90 (program)
+!
+! Builds the convolution-kernel tables M11(T), M22(T), M12(T) used by the
+! spectral boundary integral code, T = i*gamma, i = 1..n_pts, and writes
+! them in the layout main.cuf reads (one value per line, entries 1..n_pts).
+!
+! Same mathematical definitions as Kernel.cuf / global.cuf (Poisson ratio
+! 0.25 hard-coded, as there).  Differences are numerical only:
+!   * cos(x)/x and sin(x)/x integrals -> Ci and Si functions
+!   * trapezoid rule with fixed 100,000 points -> 16-point Gauss-Legendre
+!     panels, number of panels proportional to T, after changes of variable
+!     that remove the square-root end-point behaviour
+!   * no module-level T: every routine takes T as an argument, so the
+!     OpenMP loop is over table entries
+!   * entry i of every table is the kernel at T = i*gamma
+!
+! Compile:  nvfortran -O2 -mp kernel_new.f90 kernel_table.f90 -o kernel_table
+!      or:  gfortran  -O2 -fopenmp kernel_new.f90 kernel_table.f90 -o kernel_table
+! Run:      ./kernel_table gamma n_pts_u n_pts_d [outdir]
+!           (outdir defaults to ./Kernels ; it must exist)
+!======================================================================
+MODULE kernel_new
+  IMPLICIT NONE
+  INTEGER, PARAMETER :: dp = KIND(1.0d0)
+  REAL(dp), PARAMETER :: pi  = 3.14159265358979323846264338327950288_dp
+  REAL(dp), PARAMETER :: euler = 0.57721566490153286060651209008240243_dp
+  REAL(dp), PARAMETER :: aa  = 3.0_dp
+  REAL(dp), PARAMETER :: yy2 = 4.0_dp
+  REAL(dp), SAVE :: a, yyr, yy1, yr, fyr, gyr, c12
+  REAL(dp), SAVE :: xg(16), wg(16)
+  REAL(dp), SAVE :: phase_per_panel = 12.0_dp
+CONTAINS
+
+  SUBROUTINE init_kernel()
+    REAL(dp) :: c, s3, den, n1, n2
+    a   = SQRT(aa)
+    yyr = 2.0_dp - 2.0_dp/SQRT(3.0_dp)
+    yy1 = 2.0_dp + 2.0_dp/SQRT(3.0_dp)
+    yr  = SQRT(yyr)
+    c   = SQRT(1.0_dp - yyr)
+    s3  = SQRT(1.0_dp - yyr/aa)
+    den = (2.0_dp*yr)*(yyr-yy1)*(yyr-yy2)
+    fyr = (2.0_dp/pi)*(4.0_dp*c*c*s3 + c*(2.0_dp-yyr)**2)/den
+    gyr = (2.0_dp/pi)*(4.0_dp*c*(1.0_dp-yyr/aa) + s3*(2.0_dp-yyr)**2)/den
+    ! constant multiplying cos(yr*T) in M12 (as in kern12)
+    n1  = -8.0_dp*yyr/aa + 8.0_dp/aa - yyr*yyr - 4.0_dp + 6.0_dp*yyr
+    n2  = 2.0_dp*(2.0_dp-yyr)*c*s3
+    c12 = (n1+n2)/((yy1-yyr)*(yy2-yyr))
+    CALL gauleg16()
+  END SUBROUTINE init_kernel
+
+  ! 16-point Gauss-Legendre nodes and weights on [-1,1] (Newton iteration)
+  SUBROUTINE gauleg16()
+    INTEGER :: i, j, it
+    REAL(dp) :: z, z1, p1, p2, p3, pp
+    DO i = 1, 8
+      z = COS(pi*(i-0.25_dp)/16.5_dp)
+      DO it = 1, 100
+        p1 = 1.0_dp; p2 = 0.0_dp
+        DO j = 1, 16
+          p3 = p2; p2 = p1
+          p1 = ((2.0_dp*j-1.0_dp)*z*p2 - (j-1.0_dp)*p3)/j
+        END DO
+        pp = 16.0_dp*(z*p1-p2)/(z*z-1.0_dp)
+        z1 = z; z = z1 - p1/pp
+        IF (ABS(z-z1) < 1.0e-16_dp) EXIT
+      END DO
+      xg(i) = -z;  xg(17-i) = z
+      wg(i) = 2.0_dp/((1.0_dp-z*z)*pp*pp);  wg(17-i) = wg(i)
+    END DO
+  END SUBROUTINE gauleg16
+
+  ! Cosine and sine integrals Ci(x), Si(x), x > 0
+  SUBROUTINE cisi(x, ci, si)
+    REAL(dp), INTENT(IN)  :: x
+    REAL(dp), INTENT(OUT) :: ci, si
+    REAL(dp), PARAMETER :: eps = 1.0e-16_dp, fpmin = 1.0e-300_dp
+    COMPLEX(dp) :: b, c, d, h, del
+    REAL(dp) :: an, term, sumc, sums, x2
+    INTEGER :: k
+    IF (x > 2.0_dp) THEN
+      ! modified Lentz continued fraction for E1(i x)
+      b = CMPLX(1.0_dp, x, dp)
+      c = 1.0_dp/fpmin
+      d = 1.0_dp/b
+      h = d
+      DO k = 1, 100000
+        an  = -REAL(k,dp)**2
+        b   = b + 2.0_dp
+        d   = 1.0_dp/(an*d + b)
+        c   = b + an/c
+        del = c*d
+        h   = h*del
+        IF (ABS(REAL(del)-1.0_dp) + ABS(AIMAG(del)) < eps) EXIT
+      END DO
+      h  = CMPLX(COS(x), -SIN(x), dp)*h
+      ci = -REAL(h)
+      si = 0.5_dp*pi + AIMAG(h)
+    ELSE
+      ! power series
+      x2 = x*x
+      sums = x;  term = x
+      DO k = 1, 60
+        term = -term*x2/((2*k)*(2*k+1.0_dp))
+        sums = sums + term/(2*k+1.0_dp)
+        IF (ABS(term) < eps*ABS(sums)) EXIT
+      END DO
+      sumc = 0.0_dp;  term = 1.0_dp
+      DO k = 1, 60
+        term = -term*x2/((2*k-1.0_dp)*(2*k))
+        sumc = sumc + term/(2*k)
+        IF (ABS(term) < eps) EXIT
+      END DO
+      si = sums
+      ci = euler + LOG(x) + sumc
+    END IF
+  END SUBROUTINE cisi
+
+  ! Kernels at a single value of T (T >= 0)
+  SUBROUTINE kernels(T, m11, m22, m12)
+    REAL(dp), INTENT(IN)  :: T
+    REAL(dp), INTENT(OUT) :: m11, m22, m12
+    REAL(dp) :: s11, s22, s12, hw, mid, ph, y, yy, c, s3, den, f, g
+    REAL(dp) :: w, sn, ym, yh, sq1, com, phr, ends(3)
+    REAL(dp) :: ci1, si1, ci2, si2, t11, t12
+    INTEGER :: seg, npan, ip, k
+
+    ! ---- part A: y in [0,1], y = sin(phi); split at the Rayleigh point ----
+    s11 = 0.0_dp;  s22 = 0.0_dp
+    phr = ASIN(yr)
+    ends = (/ 0.0_dp, phr, 0.5_dp*pi /)
+    DO seg = 1, 2
+      npan = MAX(4, CEILING(T*(ends(seg+1)-ends(seg))/phase_per_panel))
+      hw   = 0.5_dp*(ends(seg+1)-ends(seg))/npan
+      DO ip = 1, npan
+        mid = ends(seg) + (2*ip-1)*hw
+        DO k = 1, 16
+          ph = mid + hw*xg(k)
+          y  = SIN(ph);  c = COS(ph);  yy = y*y
+          s3 = SQRT(1.0_dp - yy/aa)
+          den = (y+yr)*(yy-yy1)*(yy-yy2)
+          f  = (2.0_dp/pi)*(4.0_dp*c*c*s3 + c*(2.0_dp-yy)**2)/den
+          g  = (2.0_dp/pi)*(4.0_dp*c*(1.0_dp-yy/aa) + s3*(2.0_dp-yy)**2)/den
+          w  = wg(k)*hw*c*y*SIN(y*T)/(y-yr)
+          s11 = s11 - w*(f-fyr)
+          s22 = s22 - w*(g-gyr)
+        END DO
+      END DO
+    END DO
+
+    ! ---- part B: y in [1,a], y = ym - yh*cos(theta) ----
+    ym = 0.5_dp*(1.0_dp+a);  yh = 0.5_dp*(a-1.0_dp)
+    s12 = 0.0_dp
+    npan = MAX(16, CEILING(T*yh*pi/phase_per_panel))
+    hw   = 0.5_dp*pi/npan
+    DO ip = 1, npan
+      mid = (2*ip-1)*hw
+      DO k = 1, 16
+        ph = mid + hw*xg(k)
+        y  = ym - yh*COS(ph);  yy = y*y
+        sq1 = SQRT(2.0_dp*yh*(y+1.0_dp))*SIN(0.5_dp*ph)        ! sqrt(y^2-1)
+        s3  = SQRT(2.0_dp*yh*(a+y))*COS(0.5_dp*ph)/a           ! sqrt(1-y^2/3)
+        den = (yy-yyr)*(yy-yy1)*(yy-yy2)
+        w   = wg(k)*hw*yh*SIN(ph)*y*s3/den
+        sn  = SIN(y*T)
+        s11 = s11 - (2.0_dp/pi)*w*4.0_dp*(1.0_dp-yy)*sn
+        s22 = s22 - (2.0_dp/pi)*w*(2.0_dp-yy)**2*sn
+        s12 = s12 - w*2.0_dp*(2.0_dp-yy)*sq1*COS(y*T)
+      END DO
+    END DO
+
+    ! ---- closed-form parts ----
+    IF (T > 0.0_dp) THEN
+      CALL cisi(yr*T, ci1, si1)
+      CALL cisi((1.0_dp-yr)*T, ci2, si2)
+      t11 = ci1 - ci2
+      t12 = si1 + si2
+      com = yr*(SIN(yr*T)*t11 - COS(yr*T)*t12) + (COS(T)-1.0_dp)/T
+    ELSE
+      com = 0.0_dp
+    END IF
+    m11 = s11 + fyr*com
+    m22 = s22 + gyr*com
+    m12 = -(c12*COS(yr*T) - (2.0_dp/pi)*s12)
+  END SUBROUTINE kernels
+
+END MODULE kernel_new

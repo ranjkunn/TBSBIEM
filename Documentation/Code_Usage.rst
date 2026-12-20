@@ -82,57 +82,43 @@ Each parameter can be changed, and a new input file can be fed for solving probl
 Kernel Data
 ***************
 
-We have provided the precomputed Kernels for the USGS/SCEC benchmark problems TPV3, TPV5, TPV6, and TPV7, along with the mesh size we chose to solve the problems. 
+The convolution kernels are tabulated once per run. With '0' at the `Pre_Kernels` prompt of the input file (line 43), the code computes the tables at the start of the run, which takes a few seconds, and stores them in a directory named after the problem, for example `TPV5_Kernels`. With '1' it reads the tables stored by an earlier run; this is valid only if the grid, the time step and the duration are unchanged, and the code checks the first entry of the tables against the computed value.
 
-However, if you want to compute the kernels, a separate directory with the source code is provided. One can generate the Kernels using the following steps::
-
-  cd TBSBIEM
-  cd src_Kernels
-  make
-  cd ..
-  ./Kernel_Check
-  
-One can also generate the Kernels during the simulation.  
-  
-Just provide '0' at `Pre_Kernels` prompt in the input file, the code will generate and store in a directory given, like `TPV5_Kernels`, for example.
-
-
-**Note:** If you provide '1' at the `Pre_Kernels` prompt in the input file, the code will search for kernels with no kernels generated. Thus, be cautious when generating the kernels; provide '0' at the `Pre_Kernels` prompt in the input file.
+The input files in the repository have '0', which is the recommended setting. Kernel tables written by versions of the code before December 2026 must not be used: two of the three tables were offset by one entry, and the code now rejects them.
 
 Running a Simulation
 *********************
-The code is provided with several input files to solve USGS/SCEC benchmark problems. Namely, TPV3, TPV5, TPV6 and TPV7. One can solve these benchmark problems changing a problem name in **TPV_Problem.in** file.
+The code is provided with input files for the USGS/SCEC benchmark problems TPV3, TPV5, TPV6 and TPV7. Compile the code once::
 
-For example, if you want to solve the TPV6 problem, then store the string::
-
-   TPV6
-
-in the file **Test_Problem.in**
-
-Compile and execute the code::
-
-      cd TBSBIEM
-      cd src
+      cd TBSBIEM/src
       make
       cd ..
-      ./TBSBIEM-v1.1.0
 
+and run a problem from the top directory with the script provided::
 
-The problem TPV6 will be solved, and the data will be stored in the directory './data'.
+      ./run_tpv.sh TPV6        # one GPU
+      ./run_tpv.sh TPV6 2      # two GPUs, one MPI process per GPU
 
-Now, if you would like to run the TPV5 problem, just change the input string in the file **Test_Problem.in** to::
+The script stores the name of the problem in the file **TPV_Problem.in**, creates the directories `./data` and `./TPV6_Kernels`, and starts the executable with `mpirun`. The results are stored in `./data`. To run TPV5 instead, give ``TPV5`` to the script.
 
-   TPV6
+The same can be done by hand: write the name of the problem in **TPV_Problem.in**, create the two directories, and run::
 
-Now, just execute the code:: 
+      mpirun -np 1 ./TBSBIEM-v2.0.0-MPI
 
-      ./TBSBIEM-v1.1.0
+The files written are:
 
-The problem TPV5 will be solved, and the data will be stored in the directory './data'.
+- ``data/<problem>_StationNN.dat``: time, then slip, slip rate and traction for the components 1, 3 and 2, at each station and every time step;
+- ``data/<problem>_Fields.dat``: rupture time, final slip, peak slip rate and final tractions over the part of the fault that can slip;
+- ``data/<problem>_Input.dat``: echo of the input;
+- ``status``: progress, number of passes of the iteration and wall-clock time by section; ``error``: messages.
+
+The memory needed on the GPUs for the traction history is ``24 * N1 * N3 * Nt`` bytes, for a grid of ``N1 x N3`` points and ``Nt`` time steps. If it exceeds the memory of one GPU, use more GPUs; the history is divided equally among them.
 
 Post-Processing
 ********************* 
 We have provided GNUPLOT scripts and the benchmark data for the MDSBI code, covering TPV3, TPV5, TPV6, and TPV7, to plot various field variables at specific station points. The plots generated from the scripts provide a comparison of results from TBSBIEM and MDSBI.
+
+The Python script **make_benchmark_figures.py** in the './Post_Processing' directory draws the station histories and the rupture fronts (contours of the rupture time from the fields file) of TBSBIEM against the reference data, as in the paper; its header gives the usage. The gnuplot scripts described below are kept for the station histories; the contour script needs the snapshots, which are written only if the environment variable ``TBSBIEM_SNAPSHOTS=1`` is set.
 
 For post-processing of results of TBSBIEM, we have provided two gnuplot codes in the './Post_Processing' directory. The first code **TPV_Contour_Plots.pg** creates the contour for slip, slip-rate, :math:'\ tau_1, \tau_2` and :math:'\ tau_3` with a time interval of 0.5 Seconds. The second code, **TPV_Station_Plots.pg**, will generate a comparison of field variables at station points with MDSBI results.
 

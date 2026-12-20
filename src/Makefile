@@ -1,10 +1,12 @@
 # Compiler and flags
-Exe = ../TBSBIEM-v1.1.0
-FC = nvfortran
-FCFLAGS = -acc -cuda -gpu=managed -fast -O3
+Exe = ../TBSBIEM-v2.0.0-MPI
+FC = mpif90
+# (v9) no managed memory: device data are handled explicitly in mpi_conv.cuf
+FCFLAGS = -acc -cuda -fast -O3 -DUSE_PINNED
+# (v10) -DUSE_PINNED: page-locked host arrays for GPU transfers; remove it if it gives trouble
  
 LDFLAGS = -fopenmp -Mfree -Mpreprocess
-LIBS = -lcufft
+LIBS = -cudalib=cufft
 
 
 # Test mode flag (set TEST=1 to enable)
@@ -17,7 +19,7 @@ ifdef Minfo
     FCFLAGS  += -g -Minfo=accel
 endif
 
-Files = global.cuf Kernel.cuf cuFFT2D.cuf norms.cuf main.cuf 
+Files = kernel_new.cuf cuFFT2D.cuf mpi_conv.cuf main.cuf 
 Obs = $(Files:.cuf=.o)
 
 # Linking
