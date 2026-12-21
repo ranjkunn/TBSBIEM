@@ -13,7 +13,7 @@ Version 2.0.0 corrects the numerical scheme, adds execution on several GPUs with
 
 The archive attached to the release, ``TBSBIEM_v2.0.0_paper_data.tar.gz``, contains the data behind the figures and tables of the paper; its README describes the files.
 
-The update from version 1 to version 2 was carried out by K. Ranjith with the assistance of Claude, an AI assistant made by Anthropic: the corrections to the iteration and the kernel tables, the multi-GPU implementation, the test script and the documentation were prepared in that collaboration and verified by the author on PARAM Rudra.
+The update from version 1 to version 2 was carried out by Ranjith Kunnath with the assistance of Claude, an AI assistant made by Anthropic: the corrections to the iteration and the kernel tables, the multi-GPU implementation, the test script and the documentation were prepared in that collaboration and verified by the author on PARAM Rudra.
 
 Corrections to the numerical scheme
 ======================================
