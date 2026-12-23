@@ -12,7 +12,11 @@ The time convolution is evaluated on GPUs with OpenACC, and the Fourier modes ar
 
 .. admonition:: Try it in your browser
 
-   The `rupture explorer <https://ranjkunn.github.io/explorer.html>`_ runs the method of TBSBIEM on your own device, with nothing to install. Paint patches of stress and friction on a fault, choose the rock on each side, and watch the rupture spread; stations can be placed to record slip rate, stress and slip. It uses a coarse grid and is meant for exploring, not for quantitative results. For those, use the code itself, starting from :doc:`quickstart`.
+   .. raw:: html
+
+      <iframe src="https://ranjkunn.github.io/explorer.html?embed=1" title="A rupture spreading over a fault, computed in the browser. Opens the rupture explorer." loading="lazy" style="display:block; width:100%; max-width:30rem; aspect-ratio:3/2; border:0; margin:0 auto 1rem"></iframe>
+
+   The animation above is computed on your own device by the `rupture explorer <https://ranjkunn.github.io/explorer.html>`_, which runs the method of TBSBIEM in the browser with nothing to install. Click it to open the explorer: paint patches of stress and friction on a fault, choose the rock on each side, and watch the rupture spread; stations can be placed to record slip rate, stress and slip. It uses a coarse grid and is meant for exploring, not for quantitative results. For those, use the code itself, starting from :doc:`quickstart`.
 
 ..
 .. ################
