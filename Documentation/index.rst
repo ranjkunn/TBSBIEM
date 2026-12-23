@@ -10,6 +10,10 @@ TBSBIEM is an open-source Fortran code for the simulation of spontaneous 3D dyna
 
 The time convolution is evaluated on GPUs with OpenACC, and the Fourier modes are divided among MPI processes, one per GPU, so that a computation can use several GPUs. The loops on the host use OpenMP, and the cuFFT library is used for the Fast Fourier Transform.
 
+.. admonition:: Try it in your browser
+
+   The `rupture explorer <https://ranjkunn.github.io/explorer.html>`_ runs the method of TBSBIEM on your own device, with nothing to install. Paint patches of stress and friction on a fault, choose the rock on each side, and watch the rupture spread; stations can be placed to record slip rate, stress and slip. It uses a coarse grid and is meant for exploring, not for quantitative results. For those, use the code itself, starting from :doc:`quickstart`.
+
 ..
 .. ################
 .. Document Title
